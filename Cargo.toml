@@ -6,11 +6,11 @@ rust-version = "1.81"
 authors = [
     "Justin Latimer <justinlatimer@gmail.com>",
 ]
-description = "Driver for INA229 SPI voltage/current/power monitor"
+description = "Driver for INA229 and INA239 SPI voltage/current/power monitors"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/justinlatimer/ina229"
-keywords = ["ina229", "current-sensor", "power-monitor", "spi", "embedded-hal"]
+keywords = ["ina229", "ina239", "current-sensor", "power-monitor", "embedded-hal"]
 categories = ["embedded", "no-std", "hardware-support"]
 
 [package.metadata.docs.rs]

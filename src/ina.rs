@@ -1,20 +1,9 @@
-//! The INA229 driver itself, and the values it hands back.
-
 use core::fmt::{self, Debug, Display};
+use core::marker::PhantomData;
 use core::result::Result;
 
 use bitflags::bitflags;
 use embedded_hal::spi::{Mode, MODE_1};
-
-mod blocking;
-pub use blocking::INA229;
-
-mod registers;
-
-#[cfg(feature = "async")]
-mod asynchronous;
-#[cfg(feature = "async")]
-pub use asynchronous::INA229Async;
 
 bitflags! {
     /// Configuration register contents.
@@ -176,16 +165,16 @@ bitflags! {
     }
 }
 
-/// The SPI mode for the INA229.
+/// The SPI mode for the INA229 and INA239.
 pub const MODE: Mode = MODE_1;
 
-/// Error type for INA229 commands.
+/// Error type for INA commands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error<SPIError> {
-    /// The INA229 is not configured.
+    /// The device is not configured.
     NotConfigured,
 
-    /// An error occured during an SPI transaction.
+    /// An error occurred during an SPI transaction.
     SPIError(SPIError),
 
     /// The raw value provided doesn't fit the register being written to.
@@ -198,7 +187,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::NotConfigured => write!(f, "INA229 is not configured"),
+            Error::NotConfigured => write!(f, "device is not configured"),
             Error::SPIError(error) => write!(f, "SPI transaction failed: {}", error),
             Error::InvalidRawValue(value) => write!(f, "invalid raw value: {}", value),
         }
@@ -207,30 +196,36 @@ where
 
 impl<SPIError> core::error::Error for Error<SPIError> where SPIError: Debug + Display {}
 
-// Conversion constants
-const BUS_VOLTAGE_UV_PER_LSB: f64 = 195.3125;
-const SHUNT_VOLTAGE_NV_PER_LSB_MODE_0: f64 = 312.5;
-const SHUNT_VOLTAGE_NV_PER_LSB_MODE_1: f64 = 78.125;
-const TEMPERATURE_MC_PER_LSB: f64 = 7.8125;
-const POWER_SCALING_FACTOR: f64 = 3.2;
+/// Marker trait for supported INA device variants.
+#[allow(missing_docs)]
+pub trait InaVariant {
+    // Alert threshold conversion constants
+    const BUS_THRESHOLD_MV_PER_LSB: f64 = 3.125; // From Datasheet (INA229 Tab. 7-19, 7-20; INA239 Tab. 7-16, 7-17)
+    const SHUNT_THRESHOLD_UV_PER_LSB_MODE_0: f64 = 5.0; // From Datasheet (INA229 Tab. 7-17, 7-18; INA239 Tab. 7-14, 7-15)
+    const SHUNT_THRESHOLD_UV_PER_LSB_MODE_1: f64 = 1.25; // From Datasheet (INA229 Tab. 7-17, 7-18; INA239 Tab. 7-14, 7-15)
+    const POWER_THRESHOLD_SCALING_FACTOR: f64 = 256.0; // From Datasheet (INA229 Tab. 7-22; INA239 Tab. 7-19)
 
-// Alert threshold conversion constants
-const BUS_THRESHOLD_MV_PER_LSB: f64 = 3.125;
-const SHUNT_THRESHOLD_UV_PER_LSB_MODE_0: f64 = 5.0;
-const SHUNT_THRESHOLD_UV_PER_LSB_MODE_1: f64 = 1.25;
-const TEMPERATURE_THRESHOLD_MC_PER_LSB: f64 = TEMPERATURE_MC_PER_LSB;
-const POWER_THRESHOLD_SCALING_FACTOR: f64 = 256.0;
+    // Register maximum raw values
+    const BUS_THRESHOLD_MAX_RAW: u16 = 0x7FFF; // From Datasheet (INA229 Tab. 7-19, 7-20; INA239 Tab. 7-16, 7-17), bit-15 reserved
+    const SHUNT_CALIBRATION_MAX_RAW: u16 = 0x7FFF; // From Datasheet (Tab. 7-7), bit-15 reserved
 
-// Register maximum raw values
-const BUS_THRESHOLD_MAX_RAW: u16 = 0x7FFF; // From Datasheet (Tab. 7-19, 7-20), bit-15 reserved
-const SHUNT_CALIBRATION_MAX_RAW: u16 = 0x7FFF; // From Datasheet (Tab. 7-7), bit-15 reserved
+    // Conversion constants
+    const BUS_VOLTAGE_UV_PER_LSB: f64;
+    const SHUNT_VOLTAGE_NV_PER_LSB_MODE_0: f64;
+    const SHUNT_VOLTAGE_NV_PER_LSB_MODE_1: f64;
+    const TEMPERATURE_MC_PER_LSB: f64;
+    const POWER_SCALING_FACTOR: f64;
 
-// Calibration constants
-const DENOMINATOR: f64 = (1 << 19) as f64; // From Datasheet, 2^19
-const INTERNAL_SCALING: f64 = 13107200000.0; // From Datasheet, 13107.2 * 10^6
+    // Alert threshold conversion constants
+    const TEMPERATURE_THRESHOLD_MC_PER_LSB: f64;
+
+    // Calibration constants
+    const DENOMINATOR: f64;
+    const INTERNAL_SCALING: f64;
+}
 
 #[inline(always)]
-fn calculate_calibration_value(
+pub fn calculate_calibration_value<V: InaVariant>(
     configuration: Configuration,
     shunt_resistance: f64,
     current_expected_max: f64,
@@ -240,71 +235,74 @@ fn calculate_calibration_value(
     } else {
         1.0
     };
-    let current_lsb = calculate_current_lsb(current_expected_max);
-    let shunt_cal = INTERNAL_SCALING * current_lsb * shunt_resistance * scale;
+    let current_lsb = calculate_current_lsb::<V>(current_expected_max);
+    let shunt_cal = V::INTERNAL_SCALING * current_lsb * shunt_resistance * scale;
     (current_lsb, shunt_cal as u16)
 }
 
 #[inline(always)]
-fn calculate_current_lsb(current_expected_max: f64) -> f64 {
-    current_expected_max / DENOMINATOR
+pub fn calculate_current_lsb<V: InaVariant>(current_expected_max: f64) -> f64 {
+    current_expected_max / V::DENOMINATOR
 }
 
-fn bus_voltage_microvolts_from_raw(value: i32) -> f64 {
-    (value as f64) * BUS_VOLTAGE_UV_PER_LSB
+pub fn bus_voltage_microvolts_from_raw<V: InaVariant>(value: i32) -> f64 {
+    (value as f64) * V::BUS_VOLTAGE_UV_PER_LSB
 }
 
-fn shunt_voltage_nanovolts_from_raw(configuration: Configuration, value: i32) -> f64 {
+pub fn shunt_voltage_nanovolts_from_raw<V: InaVariant>(
+    configuration: Configuration,
+    value: i32,
+) -> f64 {
     if configuration.contains(Configuration::ADCRANGE) {
-        (value as f64) * SHUNT_VOLTAGE_NV_PER_LSB_MODE_1
+        (value as f64) * V::SHUNT_VOLTAGE_NV_PER_LSB_MODE_1
     } else {
-        (value as f64) * SHUNT_VOLTAGE_NV_PER_LSB_MODE_0
+        (value as f64) * V::SHUNT_VOLTAGE_NV_PER_LSB_MODE_0
     }
 }
 
-fn temperature_millidegrees_celsius_from_raw(value: i16) -> f64 {
-    (value as f64) * TEMPERATURE_MC_PER_LSB
+pub fn temperature_millidegrees_celsius_from_raw<V: InaVariant>(value: i16) -> f64 {
+    (value as f64) * V::TEMPERATURE_MC_PER_LSB
 }
 
-fn current_amps_from_raw(current_lsb: f64, value: i32) -> f64 {
+pub fn current_amps_from_raw(current_lsb: f64, value: i32) -> f64 {
     (value as f64) * current_lsb
 }
 
-fn power_watts_from_raw(current_lsb: f64, value: u32) -> f64 {
-    (value as f64) * current_lsb * POWER_SCALING_FACTOR
+pub fn power_watts_from_raw<V: InaVariant>(current_lsb: f64, value: u32) -> f64 {
+    (value as f64) * current_lsb * V::POWER_SCALING_FACTOR
 }
 
-fn alert_configuration_raw(configuration: DiagAlert) -> u16 {
+pub fn alert_configuration_raw(configuration: DiagAlert) -> u16 {
     let mask = DiagAlert::ALATCH | DiagAlert::CNVR | DiagAlert::SLOWALERT | DiagAlert::APOL;
     (configuration & mask).bits()
 }
 
-fn shunt_threshold_microvolts_per_lsb(configuration: Configuration) -> f64 {
+pub fn shunt_threshold_microvolts_per_lsb<V: InaVariant>(configuration: Configuration) -> f64 {
     if configuration.contains(Configuration::ADCRANGE) {
-        SHUNT_THRESHOLD_UV_PER_LSB_MODE_1
+        V::SHUNT_THRESHOLD_UV_PER_LSB_MODE_1
     } else {
-        SHUNT_THRESHOLD_UV_PER_LSB_MODE_0
+        V::SHUNT_THRESHOLD_UV_PER_LSB_MODE_0
     }
 }
 
-fn shunt_threshold_raw(configuration: Configuration, microvolts: f64) -> i16 {
-    (microvolts / shunt_threshold_microvolts_per_lsb(configuration)) as i16
+pub fn shunt_threshold_raw<V: InaVariant>(configuration: Configuration, microvolts: f64) -> i16 {
+    (microvolts / shunt_threshold_microvolts_per_lsb::<V>(configuration)) as i16
 }
 
-fn bus_threshold_raw(millivolts: f64) -> u16 {
-    (millivolts / BUS_THRESHOLD_MV_PER_LSB) as u16
+pub fn bus_threshold_raw<V: InaVariant>(millivolts: f64) -> u16 {
+    (millivolts / V::BUS_THRESHOLD_MV_PER_LSB) as u16
 }
 
-fn temperature_threshold_raw(millidegrees_celsius: f64) -> i16 {
-    (millidegrees_celsius / TEMPERATURE_THRESHOLD_MC_PER_LSB) as i16
+pub fn temperature_threshold_raw<V: InaVariant>(millidegrees_celsius: f64) -> i16 {
+    (millidegrees_celsius / V::TEMPERATURE_THRESHOLD_MC_PER_LSB) as i16
 }
 
-fn power_threshold_raw(current_lsb: f64, watts: f64) -> u16 {
-    let lsb = POWER_THRESHOLD_SCALING_FACTOR * current_lsb * POWER_SCALING_FACTOR;
+pub fn power_threshold_raw<V: InaVariant>(current_lsb: f64, watts: f64) -> u16 {
+    let lsb = V::POWER_THRESHOLD_SCALING_FACTOR * current_lsb * V::POWER_SCALING_FACTOR;
     (watts / lsb) as u16
 }
 
-fn validate_raw_value<SPIError>(value: u16, maximum: u16) -> Result<(), Error<SPIError>> {
+pub fn validate_raw_value<SPIError>(value: u16, maximum: u16) -> Result<(), Error<SPIError>> {
     if value > maximum {
         Err(Error::InvalidRawValue(value))
     } else {
@@ -312,65 +310,107 @@ fn validate_raw_value<SPIError>(value: u16, maximum: u16) -> Result<(), Error<SP
     }
 }
 
-#[derive(Default)]
-struct State {
-    config: Option<Configuration>,
-    current_lsb: Option<f64>,
+pub fn validate_signed_raw_value<SPIError>(
+    value: i16,
+    minimum: i16,
+    maximum: i16,
+) -> Result<(), Error<SPIError>> {
+    if value < minimum || value > maximum {
+        Err(Error::InvalidRawValue(value as u16))
+    } else {
+        Ok(())
+    }
 }
 
-impl State {
-    fn configuration(&self) -> Option<Configuration> {
+pub struct State<V: InaVariant> {
+    config: Option<Configuration>,
+    current_lsb: Option<f64>,
+    _variant: PhantomData<V>,
+}
+
+impl<V: InaVariant> Default for State<V> {
+    fn default() -> Self {
+        Self {
+            config: None,
+            current_lsb: None,
+            _variant: PhantomData,
+        }
+    }
+}
+
+impl<V: InaVariant> State<V> {
+    pub fn configuration(&self) -> Option<Configuration> {
         self.config
     }
 
-    fn set_configuration(&mut self, configuration: Configuration) {
+    pub fn set_configuration(&mut self, configuration: Configuration) {
         self.config = Some(configuration);
     }
 
-    fn calibration_value(
+    pub fn calibration_value(
         &self,
         shunt_resistance: f64,
         current_expected_max: f64,
     ) -> Option<(f64, u16)> {
         self.config.map(|configuration| {
-            calculate_calibration_value(configuration, shunt_resistance, current_expected_max)
+            calculate_calibration_value::<V>(configuration, shunt_resistance, current_expected_max)
         })
     }
 
-    fn set_current_lsb(&mut self, current_lsb: f64) {
+    pub fn set_current_lsb(&mut self, current_lsb: f64) {
         self.current_lsb = Some(current_lsb);
     }
 
-    fn current_lsb(&self) -> Option<f64> {
+    pub fn current_lsb(&self) -> Option<f64> {
         self.current_lsb
     }
 
-    fn shunt_threshold_raw(&self, microvolts: f64) -> Option<i16> {
+    pub fn shunt_threshold_raw(&self, microvolts: f64) -> Option<i16> {
         self.config
-            .map(|configuration| shunt_threshold_raw(configuration, microvolts))
+            .map(|configuration| shunt_threshold_raw::<V>(configuration, microvolts))
     }
 
-    fn power_threshold_raw(&self, watts: f64) -> Option<u16> {
+    pub fn power_threshold_raw(&self, watts: f64) -> Option<u16> {
         self.current_lsb
-            .map(|current_lsb| power_threshold_raw(current_lsb, watts))
+            .map(|current_lsb| power_threshold_raw::<V>(current_lsb, watts))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{calculate_calibration_value, calculate_current_lsb, Configuration};
+    use crate::{Ina229Variant, Ina239Variant};
     use approx::assert_relative_eq;
 
     #[test]
-    fn calculate_current_lsb_works() {
-        let lsb = calculate_current_lsb(10.0); // 10 Amps
+    fn calculate_current_lsb_ina229_works() {
+        let lsb = calculate_current_lsb::<Ina229Variant>(10.0); // 10 Amps
         assert_relative_eq!(lsb, 0.0000190735, max_relative = 0.00001);
     }
 
     #[test]
-    fn calculate_calibration_value_works() {
-        let (_, value) =
-            calculate_calibration_value(Configuration::from_bits_truncate(0), 0.0162, 10.0);
+    fn calculate_calibration_value_ina229_works() {
+        let (_, value) = calculate_calibration_value::<Ina229Variant>(
+            Configuration::from_bits_truncate(0),
+            0.0162,
+            10.0,
+        );
+        assert_eq!(value, 4050);
+    }
+
+    #[test]
+    fn calculate_current_lsb_ina239_works() {
+        let lsb = calculate_current_lsb::<Ina239Variant>(10.0); // 10 Amps
+        assert_relative_eq!(lsb, 0.0003051758, max_relative = 0.00001);
+    }
+
+    #[test]
+    fn calculate_calibration_value_ina239_works() {
+        let (_, value) = calculate_calibration_value::<Ina239Variant>(
+            Configuration::from_bits_truncate(0),
+            0.0162,
+            10.0,
+        );
         assert_eq!(value, 4050);
     }
 }

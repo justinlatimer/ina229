@@ -1,8 +1,11 @@
-use super::registers::*;
-use super::*;
+use core::marker::PhantomData;
+
 use embedded_hal_async::spi::SpiDevice;
 
-/// Asynchronous INA229 voltage/current/power monitor.
+use crate::ina::*;
+use crate::registers::*;
+
+/// Asynchronous INA voltage/current/power monitor.
 ///
 /// This type is available when the `async` Cargo feature is enabled.
 ///
@@ -20,28 +23,32 @@ use embedded_hal_async::spi::SpiDevice;
 /// # Ok(())
 /// # }
 /// ```
-pub struct INA229Async<SPI> {
+pub struct INAAsync<V: InaVariant, R: InaRegisters, SPI> {
     spi: SPI,
-    state: State,
+    state: State<V>,
+    _registers: PhantomData<R>,
 }
 
-impl<SPI> INA229Async<SPI> {
-    /// Create a new asynchronous INA229 device.
+impl<V: InaVariant, R: InaRegisters, SPI> INAAsync<V, R, SPI> {
+    /// Create a new asynchronous INA device.
     pub fn new(spi: SPI) -> Self {
-        INA229Async {
+        INAAsync {
             spi,
             state: State::default(),
+            _registers: PhantomData,
         }
     }
 
-    /// Destroy the asynchronous INA229 instance and return the SPI device.
+    /// Destroy the asynchronous INA instance and return the SPI device.
     pub fn release(self) -> SPI {
         self.spi
     }
 }
 
-impl<SPI, SPIError> INA229Async<SPI>
+impl<V, R, SPI, SPIError> INAAsync<V, R, SPI>
 where
+    V: InaVariant,
+    R: InaRegisters,
     SPI: SpiDevice<u8, Error = SPIError>,
 {
     async fn read_register<Register: ReadableRegister>(
@@ -113,7 +120,7 @@ where
     /// Sets the shunt calibration register to the value provided.
     /// Note: bit-15 of SHUNT_CAL is reserved, so we require value no larger than 0x7FFF.
     pub async fn set_shunt_calibration(&mut self, value: u16) -> Result<(), Error<SPIError>> {
-        validate_raw_value(value, SHUNT_CALIBRATION_MAX_RAW)?;
+        validate_raw_value(value, V::SHUNT_CALIBRATION_MAX_RAW)?;
         self.write_register::<ShuntCalibrationRegister>(value).await
     }
 
@@ -151,7 +158,7 @@ where
 
     /// Get the raw bus voltage reading.
     pub async fn bus_voltage_raw(&mut self) -> Result<i32, Error<SPIError>> {
-        self.read_register::<BusVoltageRegister>()
+        self.read_register::<R::BusVoltageRegister>()
             .await
             .map(|value| value as i32)
     }
@@ -160,12 +167,12 @@ where
     pub async fn bus_voltage_microvolts(&mut self) -> Result<f64, Error<SPIError>> {
         self.bus_voltage_raw()
             .await
-            .map(bus_voltage_microvolts_from_raw)
+            .map(bus_voltage_microvolts_from_raw::<V>)
     }
 
     /// Get the raw shunt voltage reading.
     pub async fn shunt_voltage_raw(&mut self) -> Result<i32, Error<SPIError>> {
-        self.read_register::<ShuntVoltageRegister>().await
+        self.read_register::<R::ShuntVoltageRegister>().await
     }
 
     /// Get the shunt voltage reading in nanovolts.
@@ -173,24 +180,24 @@ where
         let configuration = self.state.configuration().ok_or(Error::NotConfigured)?;
         self.shunt_voltage_raw()
             .await
-            .map(|value| shunt_voltage_nanovolts_from_raw(configuration, value))
+            .map(|value| shunt_voltage_nanovolts_from_raw::<V>(configuration, value))
     }
 
     /// Get the raw die temperature value.
     pub async fn temperature_raw(&mut self) -> Result<i16, Error<SPIError>> {
-        self.read_register::<DieTemperatureRegister>().await
+        self.read_register::<R::DieTemperatureRegister>().await
     }
 
     /// Get the die temperature in millidegrees Celsius.
     pub async fn temperature_millidegrees_celsius(&mut self) -> Result<f64, Error<SPIError>> {
         self.temperature_raw()
             .await
-            .map(temperature_millidegrees_celsius_from_raw)
+            .map(temperature_millidegrees_celsius_from_raw::<V>)
     }
 
     /// Get the raw value from the current register.
     pub async fn current_raw(&mut self) -> Result<i32, Error<SPIError>> {
-        self.read_register::<CurrentRegister>().await
+        self.read_register::<R::CurrentRegister>().await
     }
 
     /// Get the current reading in Amps.
@@ -201,7 +208,7 @@ where
             .map(|value| current_amps_from_raw(current_lsb, value))
     }
 
-    /// Get the raw value from the power register
+    /// Get the raw value from the power register.
     pub async fn power_raw(&mut self) -> Result<u32, Error<SPIError>> {
         self.read_register::<PowerRegister>().await
     }
@@ -211,7 +218,7 @@ where
         let current_lsb = self.state.current_lsb().ok_or(Error::NotConfigured)?;
         self.power_raw()
             .await
-            .map(|value| power_watts_from_raw(current_lsb, value))
+            .map(|value| power_watts_from_raw::<V>(current_lsb, value))
     }
 
     /// Get the raw shunt overvoltage threshold, from the SOVL register.
@@ -227,7 +234,7 @@ where
         self.write_register::<ShuntOverVoltageRegister>(value).await
     }
 
-    /// Set the shunt overvoltage threshold in microvolts. Requires the INA229 to already
+    /// Set the shunt overvoltage threshold in microvolts. Requires the device to already
     /// be configured, as the conversion factor depends on the ADCRANGE setting.
     pub async fn set_shunt_overvoltage_threshold_microvolts(
         &mut self,
@@ -278,7 +285,7 @@ where
         &mut self,
         value: u16,
     ) -> Result<(), Error<SPIError>> {
-        validate_raw_value(value, BUS_THRESHOLD_MAX_RAW)?;
+        validate_raw_value(value, V::BUS_THRESHOLD_MAX_RAW)?;
         self.write_register::<BusOverVoltageRegister>(value).await
     }
 
@@ -287,7 +294,7 @@ where
         &mut self,
         millivolts: f64,
     ) -> Result<(), Error<SPIError>> {
-        self.set_bus_overvoltage_threshold_raw(bus_threshold_raw(millivolts))
+        self.set_bus_overvoltage_threshold_raw(bus_threshold_raw::<V>(millivolts))
             .await
     }
 
@@ -302,7 +309,7 @@ where
         &mut self,
         value: u16,
     ) -> Result<(), Error<SPIError>> {
-        validate_raw_value(value, BUS_THRESHOLD_MAX_RAW)?;
+        validate_raw_value(value, V::BUS_THRESHOLD_MAX_RAW)?;
         self.write_register::<BusUnderVoltageRegister>(value).await
     }
 
@@ -311,13 +318,14 @@ where
         &mut self,
         millivolts: f64,
     ) -> Result<(), Error<SPIError>> {
-        self.set_bus_undervoltage_threshold_raw(bus_threshold_raw(millivolts))
+        self.set_bus_undervoltage_threshold_raw(bus_threshold_raw::<V>(millivolts))
             .await
     }
 
     /// Get the raw temperature over-limit threshold, from the TEMP_LIMIT register.
     pub async fn temperature_overlimit_threshold_raw(&mut self) -> Result<i16, Error<SPIError>> {
-        self.read_register::<TemperatureOverLimitRegister>().await
+        self.read_register::<R::TemperatureOverLimitRegister>()
+            .await
     }
 
     /// Set the raw temperature over-limit threshold, in the TEMP_LIMIT register.
@@ -325,7 +333,8 @@ where
         &mut self,
         value: i16,
     ) -> Result<(), Error<SPIError>> {
-        self.write_register::<TemperatureOverLimitRegister>(value)
+        validate_signed_raw_value(value, R::TEMP_LIMIT_MIN_RAW, R::TEMP_LIMIT_MAX_RAW)?;
+        self.write_register::<R::TemperatureOverLimitRegister>(value)
             .await
     }
 
@@ -334,7 +343,7 @@ where
         &mut self,
         millidegrees_celsius: f64,
     ) -> Result<(), Error<SPIError>> {
-        self.set_temperature_overlimit_threshold_raw(temperature_threshold_raw(
+        self.set_temperature_overlimit_threshold_raw(temperature_threshold_raw::<V>(
             millidegrees_celsius,
         ))
         .await
